@@ -157,9 +157,14 @@ xts.decrypt_area(&mut buffer[0x400..0xC00], 0x200, 2, get_nintendo_tweak);
 
 use core::convert::TryFrom;
 
+use cipher::array::ArraySize;
 pub use cipher::array::{self, Array};
 use cipher::consts::U16;
-use cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser};
+use cipher::inout::InOutBuf;
+use cipher::{
+    BlockCipherDecBackend, BlockCipherDecClosure, BlockCipherDecrypt, BlockCipherEncBackend,
+    BlockCipherEncClosure, BlockCipherEncrypt, BlockSizeUser,
+};
 
 /// Xts128 block cipher. Does not implement implement BlockMode due to XTS differences detailed
 /// [here](https://github.com/RustCrypto/block-ciphers/issues/48#issuecomment-574440662).
@@ -206,30 +211,13 @@ where
 
         let block_count = sector.len() / 16;
 
-        for i in (0..sector.len()).step_by(16).take(block_count - 1) {
-            let block = Array::slice_as_mut_array(&mut sector[i..i + 16]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.encrypt_block(block);
-            xor(block, &tweak);
-
-            tweak = galois_field_128_mul_le(tweak);
-        }
-
-        {
-            let block =
-                Array::slice_as_mut_array(&mut sector[16 * (block_count - 1)..16 * block_count])
-                    .unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.encrypt_block(block);
-            xor(block, &tweak);
-        }
+        self.cipher_1.encrypt_with_backend(XtsBlocks {
+            blocks: &mut sector[..16 * block_count],
+            tweak: &mut tweak,
+        });
 
         let remainder = sector.len() % 16;
         if remainder != 0 {
-            let last_tweak = galois_field_128_mul_le(tweak);
-
             let (full_block, partial_block) = sector[16 * (block_count - 1)..].split_at_mut(16);
             let (last_ciphertext, cipher_plaintext) = full_block.split_at(remainder);
 
@@ -237,9 +225,9 @@ where
             last_block[..remainder].copy_from_slice(partial_block);
             last_block[remainder..].copy_from_slice(cipher_plaintext);
 
-            xor(&mut last_block, &last_tweak);
+            xor(&mut last_block, &tweak);
             self.cipher_1.encrypt_block(&mut last_block);
-            xor(&mut last_block, &last_tweak);
+            xor(&mut last_block, &tweak);
 
             partial_block.copy_from_slice(last_ciphertext);
             full_block.copy_from_slice(&last_block);
@@ -298,18 +286,20 @@ where
         self.cipher_2.encrypt_block(&mut tweak);
 
         let block_count = sector.len() / 16;
+        let remainder = sector.len() % 16;
+        let full_blocks = if remainder != 0 {
+            block_count - 1
+        } else {
+            block_count
+        };
 
-        for i in (0..sector.len()).step_by(16).take(block_count - 1) {
-            let block = Array::slice_as_mut_array(&mut sector[i..i + 16]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.decrypt_block(block);
-            xor(block, &tweak);
-
-            tweak = galois_field_128_mul_le(tweak);
+        if full_blocks > 0 {
+            self.cipher_1.decrypt_with_backend(XtsBlocks {
+                blocks: &mut sector[..16 * full_blocks],
+                tweak: &mut tweak,
+            });
         }
 
-        let remainder = sector.len() % 16;
         if remainder != 0 {
             let next_to_last_tweak = tweak;
             let last_tweak = galois_field_128_mul_le(tweak);
@@ -333,12 +323,6 @@ where
 
             partial_block.copy_from_slice(last_plaintext);
             full_block.copy_from_slice(&last_block);
-        } else {
-            let block = Array::slice_as_mut_array(&mut sector[16 * (block_count - 1)..]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.decrypt_block(block);
-            xor(block, &tweak);
         }
     }
 
@@ -397,4 +381,76 @@ fn galois_field_128_mul_le(tweak_source: Array<u8, U16>) -> Array<u8, U16> {
     let special = ((tweak_source as i128 >> 127) & 0x87) as u128;
     let tweak = tweak_source << 1 ^ special;
     Array(tweak.to_le_bytes())
+}
+
+struct XtsBlocks<'a> {
+    blocks: &'a mut [u8],
+    tweak: &'a mut Array<u8, U16>,
+}
+
+impl BlockSizeUser for XtsBlocks<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for XtsBlocks<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        process_blocks::<B::ParBlocksSize>(
+            self.blocks,
+            self.tweak,
+            |b| backend.encrypt_par_blocks_inplace(b),
+            |b| backend.encrypt_block_inplace(b),
+        );
+    }
+}
+
+impl BlockCipherDecClosure for XtsBlocks<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherDecBackend<BlockSize = U16>>(self, backend: &B) {
+        process_blocks::<B::ParBlocksSize>(
+            self.blocks,
+            self.tweak,
+            |b| backend.decrypt_par_blocks_inplace(b),
+            |b| backend.decrypt_block_inplace(b),
+        );
+    }
+}
+
+#[inline(always)]
+fn process_blocks<N: ArraySize>(
+    blocks: &mut [u8],
+    tweak: &mut Array<u8, U16>,
+    par_fn: impl Fn(&mut Array<Array<u8, U16>, N>),
+    block_fn: impl Fn(&mut Array<u8, U16>),
+) {
+    let mut tw_val = u128::from_le_bytes(tweak.0);
+    let (mut blocks, _) = InOutBuf::from(blocks).into_chunks::<U16>();
+    if N::USIZE > 1 && blocks.len() >= N::USIZE {
+        let mut tweaks = Array::<Array<u8, U16>, N>::default();
+        let (par_chunks, rem) = blocks.into_chunks::<N>();
+        for mut chunk in par_chunks {
+            let out = chunk.get_out();
+            for (b, tw) in out.iter_mut().zip(tweaks.iter_mut()) {
+                tw.0 = tw_val.to_le_bytes();
+                b.0 = (u128::from_le_bytes(b.0) ^ tw_val).to_le_bytes();
+                let carry = (tw_val >> 127).wrapping_neg() & 0x87;
+                tw_val = (tw_val << 1) ^ carry;
+            }
+            par_fn(out);
+            for (b, tw) in out.iter_mut().zip(tweaks.iter()) {
+                b.0 = (u128::from_le_bytes(b.0) ^ u128::from_le_bytes(tw.0)).to_le_bytes();
+            }
+        }
+        blocks = rem;
+    }
+
+    for mut blk in blocks {
+        let out = blk.get_out();
+        out.0 = (u128::from_le_bytes(out.0) ^ tw_val).to_le_bytes();
+        block_fn(out);
+        out.0 = (u128::from_le_bytes(out.0) ^ tw_val).to_le_bytes();
+        let carry = (tw_val >> 127).wrapping_neg() & 0x87;
+        tw_val = (tw_val << 1) ^ carry;
+    }
+    tweak.0 = tw_val.to_le_bytes();
 }
